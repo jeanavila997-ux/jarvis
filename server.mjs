@@ -10,7 +10,7 @@ import { chatOllama } from './src/llm.mjs';
 import { nivelPorRegras, avisoGuarda } from './src/permissoes.mjs';
 import { classificar } from './src/classificador.mjs';
 import { criarRoteador } from './src/roteador.mjs';
-import { responderPorRegras } from './src/regras.mjs';
+import { qualRegra, responderPorRegras } from './src/regras.mjs';
 import { registrarUso, resumoUso } from './src/uso.mjs';
 import { criarReserva } from './src/reserva9router.mjs';
 import { criarTelegram } from './src/telegram.mjs';
@@ -43,6 +43,21 @@ const LOCAL_URL = (process.env.JARVIS_LOCAL_URL || '').replace(/\/$/, '');
 const LOCAL_MODEL = process.env.JARVIS_LOCAL_MODEL || 'llama3.2:3b';
 const LOCAL_TIMEOUT_MS = Number(process.env.JARVIS_LOCAL_TIMEOUT_MS || 60000);
 const CLASSIF_TIMEOUT_MS = Number(process.env.JARVIS_CLASSIF_TIMEOUT_MS || 20000);
+let orquestrarTurno;
+if (process.env.JARVIS_LANGGRAPH === '1') {
+  // O chat usa o grafo localmente, inclusive quando o ambiente tem LangSmith configurado.
+  process.env.LANGSMITH_TRACING = 'false';
+  process.env.LANGSMITH_TRACING_V2 = 'false';
+  delete process.env.LANGCHAIN_TRACING;
+  delete process.env.LANGCHAIN_TRACING_V2;
+  try {
+    ({ orquestrarTurno } = await import('./integrations/langgraph/src/jarvis-runtime.mjs'));
+    console.log('[langgraph] orquestração de chat ativada');
+  } catch (erro) {
+    if (erro.code !== 'ERR_MODULE_NOT_FOUND') throw erro;
+    console.warn('[langgraph] módulo indisponível. Instale com npm --prefix integrations/langgraph ci.');
+  }
+}
 // Reserva 9Router (PC do Jean): desligada por padrão; só depois que a nuvem falhar.
 // Rota corrente passa a ser reconstruída quando a aba Config muda a seção 9router.
 const reserva = criarReserva({ ligada: process.env.NINEROUTER_RESERVA === '1', url: process.env.NINEROUTER_URL, model: process.env.NINEROUTER_MODEL,
@@ -246,10 +261,27 @@ async function perguntar(conv, texto, { onDelta = () => {}, onPensando = () => {
   const guarda = nivelPorRegras(texto);
   if (guarda.nivel >= 1) auditar(DATA_DIR, { canal, nivel: guarda.nivel, acao: 'pedido-detectado', motivo: guarda.motivos.join(', '), conversa: conv.id, resultado: 'sem-ferramenta-ligada' });
 
+  const pedHermes = hermes.ativa ? interpretarPedidoHermes(texto) : null;
+  const executar = (decisao) => executarTurno(conv, texto, {
+    guarda, pedHermes, t0, onDelta, onPensando, onRota, signal, canal, decisao,
+  });
+  if (!orquestrarTurno) return executar();
+  return orquestrarTurno({
+    planejar: () => {
+      if (pedHermes?.nivel >= 2) return { tipo: 'confirmacao-hermes' };
+      const regra = guarda.nivel === 0 ? qualRegra(texto) : null;
+      return regra ? { tipo: 'regra', regra } : { tipo: 'modelo' };
+    },
+    selecionar: () => roteador.decidir(texto, guarda),
+    executar,
+    signal,
+  });
+}
+
+async function executarTurno(conv, texto, { guarda, pedHermes, t0, onDelta, onPensando, onRota, signal, canal, decisao }) {
   let resposta = '', erro = null, fontes = [], modelo = 'regras', tokensIn = null, tokensOut = null, retidos = 0;
   let dec = { rota: 'regras', motivo: '', nivel: guarda.nivel };
 
-  const pedHermes = hermes.ativa ? interpretarPedidoHermes(texto) : null;
   if (pedHermes && pedHermes.nivel >= 2) {
     dec.motivo = 'hermes-nivel2';
     resposta = pedHermes.erro
@@ -270,7 +302,7 @@ async function perguntar(conv, texto, { onDelta = () => {}, onPensando = () => {
     const trechos = indice.buscar(usuarios);
     fontes = [...new Set(trechos.map(t => t.nota))];
     const historico = conv.mensagens.filter(m => !m.erro && m.content).slice(-MAX_HIST).map(({ role, content }) => ({ role, content }));
-    dec = await roteador.decidir(texto, guarda);
+    dec = decisao ?? await roteador.decidir(texto, guarda);
 
     if (dec.rota === 'local') {
       onRota({ rota: 'local', modelo: LOCAL_MODEL });
@@ -438,7 +470,7 @@ const server = http.createServer(async (req, res) => {
     if (!res.headersSent) json(res, e.status === 400 ? 400 : 500, { erro: e.message }); else res.end();
   }
 });
-server.listen(PORT, HOST, () => console.log(`[jarvis] ouvindo em ${HOST}:${PORT} · principal ${MODEL} via ${OLLAMA_URL} · local ${roteador.localLigado ? LOCAL_MODEL : 'desligado'} · hermes ${hermes.ativa ? 'ligado' : 'off'} · nvidia ${nvidia.ativa ? 'ligado' : 'off'} · mestre ${mestre.ativa ? 'ligado' : 'off'} · voz ${voz.ativa ? 'ligada' : 'off'}`));
+server.listen(PORT, HOST, () => console.log(`[jarvis] ouvindo em ${HOST}:${server.address().port} · principal ${MODEL} via ${OLLAMA_URL} · local ${roteador.localLigado ? LOCAL_MODEL : 'desligado'} · hermes ${hermes.ativa ? 'ligado' : 'off'} · nvidia ${nvidia.ativa ? 'ligado' : 'off'} · mestre ${mestre.ativa ? 'ligado' : 'off'} · voz ${voz.ativa ? 'ligada' : 'off'}`));
 atualizarSnaps().catch(() => {});
 const telegram = criarTelegram({
   token: process.env.TELEGRAM_BOT_TOKEN, chatPermitido: process.env.TELEGRAM_ALLOWED_CHAT_ID, dataDir: DATA_DIR,

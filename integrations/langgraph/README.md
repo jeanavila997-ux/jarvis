@@ -13,6 +13,10 @@ npm start -- "status curto do JARVIS"
 
 As versões são fixas e o `package-lock.json` deve ser mantido no Git.
 
+Na raiz do JARVIS, ative a orquestração experimental com `JARVIS_LANGGRAPH=1 npm start`.
+No PowerShell, use `$env:JARVIS_LANGGRAPH = '1'` antes de executar `npm start`.
+O servidor registra a ativação na partida. Se o pacote estiver ausente, usa o fluxo padrão e registra um aviso.
+
 ## Grafo inicial
 
 1. `taskPlanning`: cria o plano estruturado.
@@ -20,7 +24,10 @@ As versões são fixas e o `package-lock.json` deve ser mantido no Git.
 3. `taskExecution`: executa e registra falhas.
 4. `responseGeneration`: consolida o resultado.
 
-Quando a execução falha, o grafo volta à seleção de modelo até `maxAttempts`. Os handlers são injetáveis, permitindo conectar gradualmente o roteador, o Mestre MCP e o Hermes sem acoplar o framework ao servidor principal.
+No exemplo isolado, o grafo volta à seleção de modelo até `maxAttempts`.
+No servidor, o grafo decide entre as regras de chat e o roteador existente de modelos. Ele chama o núcleo uma vez por turno, preservando sua sequência de rotas alternativas, o streaming e o histórico.
+`/hermes` e `/mestre` passam pelas regras existentes de consulta. As operações que exigem confirmação seguem pelo fluxo do Telegram.
+O grafo recebe apenas metadados de roteamento e o servidor desativa o rastreamento LangSmith antes de carregar o módulo.
 
 ## Segurança
 
